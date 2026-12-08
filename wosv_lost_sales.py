@@ -1,11 +1,24 @@
 """
 WOSV Lost Sales: WOSV-brand items that were on a Top Shelf sales order but
-didn't ship on it (the ERP's Report > Lost Sales), and whether each one has
-been made up since.
+didn't ship on it, and whether each one has been made up since.
 
-Why this exists: when a lost item is sent later, it goes out on a NEW sales
-order / invoice, so the ERP's Lost Sales report never clears the original
-line. This module works out which ones have actually been fulfilled since.
+WHERE LOST LINES COME FROM:
+  Straight from the sales orders, NOT the ERP's Report > Lost Sales - that
+  report turned out to leave out most short-shipped orders (Dec 2026: it
+  listed 7 of 22 short WOSV lines since Nov 1, e.g. SO 1094's 2 hoodies
+  were missing). So:
+    - every sales order created on/after LOST_SALES_START_DATE whose status
+      shows it has been invoiced (Partially Invoiced / Invoiced / Completed),
+    - every line on it for a WOSV-brand product,
+    - lost qty = ordered qty - invoiced qty on that order (if > 0).
+  Orders not invoiced yet (Pending Approve, Picking In Progress, ...) are
+  skipped - nothing has shipped short yet. If more of an order is later
+  invoiced on the SAME sales order, its invoiced qty goes up and the line
+  shrinks or disappears on its own.
+
+Why matching is needed: when a lost item is sent later, it usually goes out
+on a NEW sales order / invoice, so the original order never shows it as
+shipped. This module works out which ones have been fulfilled since.
 
 HOW A LOST LINE COUNTS AS FULFILLED (automatic, nothing to tick off):
   A lost line = (original sales order, product, customer, lost qty, date).
@@ -21,7 +34,8 @@ HOW A LOST LINE COUNTS AS FULFILLED (automatic, nothing to tick off):
   owed. A store's normal reorder of the item also counts - they got it.
 
 Data (all from the ERP via topshelf_erp.ErpClient, read-only):
-  - lost lines: lost_sales_by_product(), filtered to the WOSV brand
+  - WOSV products: product_ids_for_brand()
+  - sales orders + their lines: list_sales_orders(), sales_order_line_items()
   - later invoices: product_sales_history() for each product involved
   - which sales order an invoice came from: invoice_sales_order_id(), only
     looked up for invoices that could match (same customer, late enough)
@@ -29,16 +43,12 @@ Data (all from the ERP via topshelf_erp.ErpClient, read-only):
 Brand: WOSV is brand id 9 in the ERP (WOSV_BRAND_ID env var to override).
 Items only show up here once their Brand is set to WOSV on the product.
 
-Order statuses: the ERP's own Lost Sales report leaves out Completed (655)
-sales orders by default, but an order goes to Completed once the rest of it
-is invoiced even when some lines never shipped - so this page includes
-Completed orders too, or those lost lines would silently disappear.
-
 Start date: only sales orders created on or after LOST_SALES_START_DATE
 (Nov 1, 2026; WOSV_LOST_SALES_START env var, YYYY-MM-DD, to override).
 """
 import os
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
@@ -49,8 +59,13 @@ from sales_pace import store_local_today
 WOSV_BRAND_ID = int(os.getenv("WOSV_BRAND_ID", "9"))
 TZ = topshelf_erp.ERP_TIMEZONE
 
-# The ERP's default Lost Sales statuses plus 655 = Completed.
-LOST_SALES_STATUS_IDS = topshelf_erp.LOST_SALES_ORDER_STATUS_IDS + ",655"
+# Sales order statuses that mean at least one invoice has been made, so a
+# line invoiced short of what was ordered really did ship short.
+INVOICED_SO_STATUSES = {"Partially Invoiced", "Invoiced", "Completed"}
+
+# Line items of Completed sales orders don't change any more, so they're
+# kept for the life of the server process instead of re-pulled every load.
+_completed_lines_cache = {}
 LOST_SALES_START_DATE = date.fromisoformat(os.getenv("WOSV_LOST_SALES_START", "2026-11-01"))
 
 
@@ -59,8 +74,8 @@ LOST_SALES_START_DATE = date.fromisoformat(os.getenv("WOSV_LOST_SALES_START", "2
 # ---------------------------------------------------------------------------
 
 def _parse_ts(value):
-    """ERP timestamps come as "2026-10-05T16:28:48.000+00:00" (lost sales
-    report) or "2026-10-06 19:59:41" (sales history) - both UTC. Returns an
+    """ERP timestamps come as "2026-10-05T16:28:48.000+00:00" or
+    "2026-10-06 19:59:41" - both UTC. Returns an
     aware UTC datetime, or None."""
     if not value:
         return None
@@ -83,33 +98,43 @@ def _num(value):
 # Matching (pure - no ERP calls, so it can be tested on saved data)
 # ---------------------------------------------------------------------------
 
-def lost_lines_from_report(lost_products):
-    """Flattens the Lost Sales by Product report into one dict per lost
-    sales-order line."""
+def lost_lines_from_sales_orders(sales_orders, lines_by_so, product_ids):
+    """One dict per short-shipped line: ordered - invoiced > 0, on an
+    invoiced sales order, for a product in `product_ids`.
+
+    sales_orders: dicts from ErpClient.list_sales_orders()
+    lines_by_so: {sales_order_id: [line dicts from sales_order_line_items()]}
+    """
     lines = []
-    for p in lost_products:
-        for o in p.get("lossSalesBySalesRepWithOrderDtoDtoList") or []:
-            lost_qty = _num(o.get("lostQuantity"))
+    for so in sales_orders:
+        if so.get("status") not in INVOICED_SO_STATUSES:
+            continue
+        for li in lines_by_so.get(so.get("id")) or []:
+            if li.get("productId") not in product_ids:
+                continue
+            ordered = _num(li.get("quantity"))
+            invoiced = _num(li.get("invoiceQuantity"))
+            lost_qty = ordered - invoiced
             if lost_qty <= 0:
                 continue
             lines.append({
-                "product_id": p.get("productId"),
-                "product": p.get("productName") or "",
-                "sku": p.get("sku") or "",
-                "upc": p.get("upc") or "",
-                "in_stock": p.get("availableQuantity"),
-                "sales_order_id": o.get("salesOrderId"),
-                "so_time": _parse_ts(o.get("insertedTimestamp")),
-                "so_status": o.get("status") or "",
-                "customer_id": o.get("customerId"),
-                "customer": o.get("customerName") or "",
-                "store": o.get("company") or o.get("customerName") or "",
-                "rep": o.get("salesRepresentativeName") or "",
-                "ordered": _num(o.get("orderQuantity")),
-                "sold": _num(o.get("soldQuantity")),
+                "product_id": li.get("productId"),
+                "product": li.get("productName") or "",
+                "sku": li.get("sku") or "",
+                "upc": li.get("upc") or "",
+                "in_stock": li.get("availableQuantity"),
+                "sales_order_id": so.get("id"),
+                "so_time": _parse_ts(so.get("insertedTimestamp")),
+                "so_status": so.get("status") or "",
+                "customer_id": so.get("customerId"),
+                "customer": so.get("customerName") or "",
+                "store": so.get("companyName") or so.get("customerName") or "",
+                "rep": so.get("salesRepName") or "",
+                "ordered": ordered,
+                "sold": invoiced,
                 "lost_qty": lost_qty,
-                "unit_cost": _num(o.get("costPrice")),
-                "unit_price": _num(o.get("retailAfterDiscount") or o.get("sellingPrice")),
+                "unit_cost": _num(li.get("costPrice")),
+                "unit_price": _num(li.get("retailAfterDiscount") or li.get("retailPrice")),
             })
     return lines
 
@@ -132,7 +157,6 @@ def match_fulfillments(lost_lines, history_by_product, invoice_sales_order):
     for (product_id, customer_id), lines in by_key.items():
         lines.sort(key=lambda l: (l["so_time"] or datetime.min.replace(tzinfo=timezone.utc), l["sales_order_id"] or 0))
         earliest = lines[0]["so_time"]
-        lost_so_ids = {l["sales_order_id"] for l in lines}
 
         invoices = []
         for inv in history_by_product.get(product_id) or []:
@@ -183,16 +207,34 @@ def start_utc():
 
 
 def fetch_lines(client=None, today=None, progress=None):
-    """Pulls WOSV lost lines since LOST_SALES_START_DATE and matches them. Returns the
-    list of line dicts (see lost_lines_from_report + match_fulfillments)."""
+    """Pulls WOSV short-shipped lines since LOST_SALES_START_DATE and matches
+    them. Returns the list of line dicts (see lost_lines_from_sales_orders +
+    match_fulfillments)."""
     client = client or topshelf_erp.ErpClient()
     today = today or store_local_today()
     start = start_utc()
     end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=TZ).astimezone(timezone.utc) - timedelta(seconds=1)
 
-    report = client.lost_sales_by_product(start, end, brand_id=WOSV_BRAND_ID,
-                                          sales_order_status_ids=LOST_SALES_STATUS_IDS)
-    lines = lost_lines_from_report(report)
+    wosv_ids = client.product_ids_for_brand(WOSV_BRAND_ID)
+    orders = [o for o in client.list_sales_orders(start, end) if o.get("status") in INVOICED_SO_STATUSES]
+    if progress:
+        progress(f"Reading {len(orders)} sales orders")
+
+    def so_lines(order):
+        so_id = order["id"]
+        if so_id in _completed_lines_cache:
+            return so_id, _completed_lines_cache[so_id]
+        items = client.sales_order_line_items(so_id)
+        if order.get("status") == "Completed":
+            _completed_lines_cache[so_id] = items
+        return so_id, items
+
+    # A few at a time - one by one is slow once there are a couple hundred
+    # orders, and more than this risks the ERP's rate limit.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        lines_by_so = dict(pool.map(so_lines, orders))
+
+    lines = lost_lines_from_sales_orders(orders, lines_by_so, wosv_ids)
     if not lines:
         return []
 

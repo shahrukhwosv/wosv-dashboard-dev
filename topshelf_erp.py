@@ -416,6 +416,48 @@ class ErpClient:
                 return lines
             page += 1
 
+    # -- sales orders -------------------------------------------------------
+
+    def list_sales_orders(self, start_utc, end_utc):
+        """Every sales order created between two times (Sales > Sales
+        Orders list). Each has id, status ("Partially Invoiced",
+        "Invoiced", "Completed", "Pending Approve", "Cancelled", ...),
+        insertedTimestamp (UTC), customerId, customerName, companyName,
+        salesRepName."""
+        orders, page = [], 0
+        while True:
+            result = self.get("/salesOrder/list", {
+                "storeIds": ERP_STORE_IDS,
+                "startDate": _fmt_utc(start_utc),
+                "endDate": _fmt_utc(end_utc),
+                "page": page,
+                "size": 200,
+            })
+            orders.extend((result or {}).get("content") or [])
+            if (result or {}).get("last", True):
+                return orders
+            page += 1
+
+    def sales_order_line_items(self, sales_order_id):
+        """Lines of one sales order: productId, productName, sku,
+        quantity (ordered), invoiceQuantity (invoiced so far),
+        retailAfterDiscount, costPrice, availableQuantity, status."""
+        result = self.get(f"/salesOrder/lineItem/{sales_order_id}", {"storeIds": ERP_STORE_IDS})
+        return [li for li in (result or []) if not li.get("deleted")]
+
+    def product_ids_for_brand(self, brand_id):
+        """Ids of every product whose Brand is `brand_id`."""
+        ids, page = set(), 0
+        while True:
+            result = self.get("/product/list", {
+                "storeIds": ERP_STORE_IDS, "brandId": brand_id, "page": page, "size": 200,
+            }) or {}
+            content = result.get("content") or []
+            ids.update(p.get("id") for p in content if p.get("id") is not None)
+            if result.get("last", True) or not content:
+                return ids
+            page += 1
+
     def invoice_shipments(self, invoice_id):
         """Shipment records the ERP keeps for this invoice - for ShipStation
         orders, channelOrderId is the ShipStation orderId."""

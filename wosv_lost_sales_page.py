@@ -159,14 +159,14 @@ if not open_df.empty or not done_df.empty:
 
 with st.expander("How this works"):
     st.markdown(
-        "- **Lost lines** come from the ERP's *Report > Lost Sales* (by product), filtered to the **WOSV** brand, "
-        f"for sales orders created since {since}, including orders the ERP has marked Completed (the ERP's own "
-        "report leaves those out, which hides lines that never shipped). An item only appears here once its "
-        "Brand is set to WOSV on the product in the ERP.\n"
+        "- **Lost lines** are read straight from the sales orders: every **WOSV**-brand line on a sales order "
+        f"created since {since} that has been invoiced (Partially Invoiced, Invoiced or Completed) where less was "
+        "invoiced than ordered. The ERP's own *Report > Lost Sales* isn't used - it leaves out many short-shipped "
+        "orders. An item only appears here once its Brand is set to WOSV on the product in the ERP.\n"
         "- A line counts as **fulfilled** when a later invoice sends the **same product** to the **same store**. "
         "The original order's own invoice never counts. Quantities are applied oldest lost line first, so "
         "a partial shipment leaves the rest still owed. A store's normal reorder of the item counts too.\n"
-        "- If the original order is later invoiced in full on the same sales order, the ERP drops it from Lost "
-        "Sales, and it drops off this page too.\n"
+        "- If the rest of the original order is later invoiced on the same sales order, the line shrinks or "
+        "drops off on its own.\n"
         "- Data is live from the ERP, cached for 15 minutes. Use **Refresh from ERP** after sending something."
     )
